@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "haraj-mcp"
-version = "0.5.0"
-description = "Model Context Protocol server for haraj.com.sa — search and fetch Saudi marketplace listings from any MCP-aware agent."
+version = "0.6.0"
+description = "Model Context Protocol server for haraj.com.sa — search Saudi marketplace listings and manage your own from any MCP-aware agent."
 requires-python = ">=3.10"
 readme = "README.md"
 license = { text = "MIT" }
@@ -17,7 +17,10 @@ dependencies = [
     "httpx>=0.27,<1.0",
     "pydantic>=2.7,<3.0",
     "python-dotenv>=1.0,<2.0",
-    "mcp>=1.0,<2.0",
+    "mcp>=1.30,<2.0",
+    "pillow>=11,<13",
+    "pyjwt>=2.10,<3.0",
+    "uvicorn>=0.31,<1.0",
 ]
 
 [project.scripts]
@@ -29,3 +32,9 @@ packages = ["haraj_mcp", "haraj"]
 
 [tool.setuptools.package-data]
 "haraj_mcp" = ["py.typed"]
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]

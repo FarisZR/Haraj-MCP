@@ -11,7 +11,8 @@ from dataclasses import dataclass
 @dataclass
 class HarajAuth:
     jwt: str
-    last_request_id: str
+    # The site sends the id of its previous request, or nothing on the first.
+    last_request_id: str = ""
 
     def authorization_header(self) -> str:
         return f"Bearer {self.jwt}"

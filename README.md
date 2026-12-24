@@ -2,65 +2,118 @@
 
 [![M8ven Live Monitored](https://m8ven.ai/badge/mcp/bibo242-haraj-mcp-try47z)](https://m8ven.ai/mcp/bibo242-haraj-mcp-try47z)
 
-A **Model Context Protocol (MCP) server** for [haraj.com.sa](https://haraj.com.sa) — the largest classified-ads marketplace in Saudi Arabia.
+An [MCP](https://modelcontextprotocol.io) server for [haraj.com.sa](https://haraj.com.sa), the
+largest classifieds marketplace in Saudi Arabia. An AI assistant can use it to search listings
+and to run your own seller account: publish, edit and close listings, and answer buyers.
 
-This server exposes **21 tools** to any MCP-aware agent (Claude Desktop, Cursor, opencode, Zed, etc.) so it can search and fetch marketplace listings in real time, no copy-paste of curl commands required.
+It runs locally over stdio (Claude Desktop, Claude Code, Cursor) or in Docker for ChatGPT and other
+remote clients.
 
-**All tools mirror the real haraj.com.sa operations** captured from a live browser session (2026-08-17). No hallucinated filters — every argument matches what the live front end actually sends in its GraphQL calls.
+> **Unofficial, and partly unproven.** Haraj has no public API. The seller and message tools
+> follow what Haraj's own web and Android clients send and are tested against fakes, but no
+> listing or message has been sent to a real account with them yet. See
+> [docs/HARAJ_API.md](docs/HARAJ_API.md) for the status of each tool, account risk and a safe
+> first check.
 
+## Tools
+
+18 tools are on by default. Choose with `HARAJ_MCP_TOOLSETS` (comma-separated, or `all`).
+
+| Toolset | Tools |
+|---|---|
+| `seller` | `my_listings`, `listing_options`, `upload_listing_photo`, `create_listing`, `edit_listing`, `close_listing`, `bump_listing` |
+| `messages` | `conversations`, `send_message`, `mark_conversation_read` |
+| `market` | `search`, `fetch_feed`, `get_post_details`, `comments`, `user`, `post_contact`, `notes`, `check_auth` |
+| `extras` (off) | `promoted_posts`, `related_tags`, `sellers_list`, `post_like_info`, `is_following_tag`, `is_following_user`, `follow_user`, `search_suggest`, `trending_keywords`, `locker_shipment_offer`, `outgoing_buy_requests`, `user_mention_suggestions`, `live_streams` |
+
+**Nothing is published by accident.** `create_listing`, `edit_listing`, `close_listing` and
+`send_message` first return a preview with a one-time code. Only a second call with the same
+content and that code goes through. Writes are never retried automatically, so a network
+problem cannot publish twice. `HARAJ_MCP_READ_ONLY=1` removes every tool that changes something.
+
+**Closing a listing deletes it.** Haraj has no "sold" state, and says you cannot publish a new
+listing for 6 hours after deleting one.
+
+## Install
+
+```bash
+git clone https://github.com/FarisZR/Haraj-MCP && cd Haraj-MCP
+pip install -e .
+haraj-mcp login
 ```
-Claude Desktop / Cursor / opencode
-        │
-        │  MCP (JSON-RPC over stdio)
-        ▼
-   ┌──────────────┐
-   │  haraj-mcp   │ ── HTTPS ──▶  graphql.haraj.com.sa
-   │  (Python)    │                + livestream.haraj.com.sa
-   └──────────────┘
+
+`login` asks for your Haraj username or mobile number and your password. Leave the password
+empty to get a code by SMS instead. It goes straight to Haraj and is not saved. The session is
+kept in `~/.local/state/haraj-mcp/session.json`, which only you can read, and renews itself.
+When it ends one day, the assistant says so and you sign in again.
+
+Haraj accounts that only use Nafath can set `HARAJ_JWT` and `HARAJ_REFRESH_TOKEN` in `.env`
+instead, copied from the cookies `accessToken` and `refreshToken` of a signed-in browser.
+
+## Connect a local client
+
+```bash
+claude mcp add haraj -- haraj-mcp
 ```
 
-## Tools exposed (21)
+Claude Desktop, Cursor and others:
 
-### Discovery
-| Tool | Purpose |
-|------|---------|
-| `trending_keywords(range_in_days)` | Top trending search terms (default 7 days) |
-| `search_suggest(prefix)` | Live search-box autocomplete (top 10) |
-| `related_tags(tag)` | Cities-with-counts for a given tag |
-| `live_streams(limit)` | Currently-open haraj live shopping streams |
+```json
+{
+  "mcpServers": {
+    "haraj": {
+      "command": "haraj-mcp"
+    }
+  }
+}
+```
 
-### Feed / search
-| Tool | Purpose |
-|------|---------|
-| `fetch_feed(tag, city?, cities?, page?, before_update_date?, limit?)` | Tag-based feed (homepage + category pages). `before_update_date` is the cursor — pass the last item's `updateDate` to get the next page. |
-| `search(keyword, cities?, city?, tag?, tags?, during_date?, near?, ...)` | Keyword search. `during_date` accepts `1days`/`3days`/`1week`/`1months`. `near` is a geohash `@lat,lon`. |
-| `promoted_posts(tag)` | Promoted-post carousel for a tag |
-| `sellers_list(tags, page?)` | Sellers per tag (real estate etc.) |
+## Connect ChatGPT or another remote client
 
-### Post detail
-| Tool | Purpose |
-|------|---------|
-| `get_post_details(post_id)` | Post + 3 related groups (via the real `similarPosts` endpoint — canonical "fetch by id") |
-| `post_like_info(post_id)` | `{is_like, total, is_following}` |
-| `comments(post_id)` | Comment list |
-| `post_contact(post_id)` | `{contactText, contactMobile, shouldEnableWhatsApp}` |
-| `locker_shipment_offer(post_id)` | `{offerId, isEligible, price}` (Locker shipping) |
+Follow **[docs/REMOTE_SETUP.md](docs/REMOTE_SETUP.md)**. The image is
+`ghcr.io/fariszr/haraj-mcp`. ChatGPT connects through OpenAI's tunnel, so nothing has to be public.
+For clients that insist on OAuth, the server has a small built-in version: you paste one token.
 
-### User
-| Tool | Purpose |
-|------|---------|
-| `user(username?, user_id?, rating_summary_only?)` | Full profile (rating, followers, location history, badges) |
-| `is_following_user(username)` | bool |
-| `follow_user(username)` | Mutation: toggles follow |
-| `user_mention_suggestions()` | For @-mentions |
+## Alerts for new messages
 
-### Account
-| Tool | Purpose |
-|------|---------|
-| `notes(set_read?)` | Notifications (the bell icon) |
-| `outgoing_buy_requests(page?)` | "Buy with confidence" escrow history |
-| `is_following_tag(tag)` | bool |
-| `check_auth()` | Verify `.env` credentials are still valid |
+ChatGPT, including dots, can wait for a buyer to write and then act. The remote server offers
+three [MCP Events](https://developers.openai.com/plugins/build/mcp-events):
+
+| Event | Sent when |
+|---|---|
+| `message.received` | Someone sends you a private message. Can be limited to one conversation |
+| `notification.received` | Something new is under the bell icon, such as a comment on a listing |
+| `session.ended` | Haraj signed the server out, so the other alerts have stopped |
+
+Ask for it in words: *"When a buyer messages me on Haraj, read the conversation and draft a
+reply for me to approve."* Alerts arrive within about a minute. They need the remote setup;
+the local stdio server cannot send them.
+
+## Settings
+
+| Variable | Purpose |
+|---|---|
+| `HARAJ_SESSION_FILE` | Where the session is saved. Treat it like a password |
+| `HARAJ_JWT`, `HARAJ_REFRESH_TOKEN` | Tokens from a browser, instead of `haraj-mcp login` |
+| `HARAJ_MCP_ENV` | Path of a `.env` file with the settings above |
+| `HARAJ_MCP_POLL_SECONDS` | How often to look for new messages while someone is subscribed. Default 60, at least 15 |
+| `HARAJ_MCP_TOOLSETS` | Default `seller,messages,market` |
+| `HARAJ_MCP_READ_ONLY` | `1` hides every tool that changes something |
+| `HARAJ_MCP_IMAGE_DIR` | Folder `upload_listing_photo(path=…)` may read. Off by default |
+| `HARAJ_MCP_LOG_LEVEL` | Default `INFO` |
+| `HARAJ_MCP_TRANSPORT` | `stdio` (default) or `http`, same as `--transport` |
+| `HARAJ_MCP_HOST`, `HARAJ_MCP_PORT` | HTTP address, default `127.0.0.1:8000` |
+| `HARAJ_MCP_TOKEN` | Secret that protects the HTTP server, at least 32 characters |
+| `HARAJ_MCP_PUBLIC_URL` | HTTPS address of the server. Turns on OAuth and the Haraj sign-in page |
+| `HARAJ_MCP_NO_AUTH` | `1` runs HTTP without a token, on a loopback address only |
+
+## More
+
+- [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md): when to use which tool, with example workflows
+- [docs/HARAJ_API.md](docs/HARAJ_API.md): where the Haraj contracts come from, and account risk
+- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): tests, code layout, and why the tools look as they do
+
+## Compact results
 
 For `fetch_feed`, `promoted_posts`, and `search`, pass `full=True` to get the entire `Post` object instead of a compact summary. The compact summary has these keys:
 ```json
@@ -87,125 +140,16 @@ For `fetch_feed`, `promoted_posts`, and `search`, pass `full=True` to get the en
 
 The compact result includes up to **3 image URLs** (`thumb_urls`). Pass any of those URLs to your vision tool to view the post's photos. For posts with more than 3 images, the rest are in the full Post object (`full=True`) or in `get_post_details(post_id)` — `image_count` tells you the total.
 
-## Install
+## What changed in v0.6.0
 
-```bash
-cd /mnt/W/Desktop/Software/haraj-mcp
-pip install -e .
-```
-
-This installs the `haraj-mcp` console script on your PATH.
-
-## Configure auth
-
-```bash
-cp .env.example .env
-# Edit .env and paste your HARAJ_JWT and LAST_REQUEST_ID.
-```
-
-How to get fresh values (they expire every ~10 days):
-
-1. Open <https://haraj.com.sa> in Chrome and log in.
-2. **F12** → **Network** tab → click any `graphql.haraj.com.sa` request.
-3. In **Headers**, copy `authorization` (starts with `Bearer eyJ…`) and `lastRequestId`.
-4. Paste into `.env` and restart the MCP server.
-
-You can verify with `check_auth` — it returns the JWT's `exp` claim and `seconds_remaining`.
-
-## Wire into your MCP client
-
-### opencode / Claude Desktop / Cursor
-
-Add this to your client's MCP config (usually `~/.config/opencode/opencode.json`, `~/Library/Application Support/Claude/claude_desktop_config.json`, or `~/.cursor/mcp.json`):
-
-```json
-{
-  "mcpServers": {
-    "haraj": {
-      "command": "haraj-mcp",
-      "cwd": "/mnt/W/Desktop/Software/haraj-mcp"
-    }
-  }
-}
-```
-
-The server reads `.env` from `cwd`, so secrets stay in the project directory and don't leak into your MCP client config.
-
-### Custom `.env` location
-
-Set `HARAJ_MCP_ENV=/path/to/.env` in the `env` block of the MCP config.
-
-## Example agent prompts
-
-Once wired in, your agent can answer:
-
-> "What's trending on haraj today?"
-
-> "Fetch the latest 20 posts in `حراج السيارات` (the cars category)."
-
-> "Search haraj for `RTX 4090` in the last week (`during_date=1week`)."
-
-> "Get the seller's profile and all their current listings for post_id=185354313."
-
-> "What shipping fee do I pay if I buy this post via Locker?"
-
-> "What are people typing in the search box after `شاشة`?"
-
-> "List all open live shopping streams right now."
-
-## Run without an MCP client (debug)
-
-Pipe JSON-RPC messages directly into the server:
-
-```bash
-echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"0"}}
-{"jsonrpc":"2.0","method":"notifications/initialized"}
-{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_regions","arguments":{}}}' | python -m haraj_mcp
-```
-
-## Tests
-
-```bash
-python tests/test_smoke.py
-```
-
-12 tests cover: tool registration (21 tools), live `version` URL, `sec-ch-ua-platform-version` header, `initalChars` typo preservation, real search variables, compact serializer shape, JWT validation (valid/expired/malformed), `check_auth` error handling, a full stdio end-to-end test, tool annotations (all four hints declared as booleans on every tool), and JSON-schema descriptions on every tool parameter.
-
-## Agent guide
-
-For a per-tool "what is this used for" reference (and example agent workflows), see **[`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md)**. It explains:
-
-- The 21 tools organized by use case (discovery, feed/search, post detail, user, account)
-- Common multi-step workflows (e.g. "find me a deal on an RTX 4090" → 5 chained tool calls)
-- Pagination cheatsheet (which tools use which cursor)
-- Privacy / safety notes (which tools return sensitive data like IBANs and mobile numbers)
-- Conversation snippets showing the agent calling tools
-
-Share `docs/AGENT_GUIDE.md` with the LLM client (or use it as a reference when writing system prompts).
-
-## Project structure
-
-```
-haraj-mcp/
-├── pyproject.toml
-├── README.md
-├── LICENSE
-├── .env.example
-├── src/haraj_mcp/
-│   ├── __init__.py
-│   ├── __main__.py        # entry point: `python -m haraj_mcp`
-│   ├── server.py         # FastMCP setup, 21 tool registrations
-│   ├── tools.py          # the 21 tool implementations
-│   └── auth.py           # .env reader + JWT validation
-├── haraj/                # GraphQL client (captured from live haraj.com.sa)
-│   ├── client.py
-│   ├── models.py
-│   ├── queries.py        # 20 exact-captured query strings
-│   ├── constants.py
-│   ├── auth.py
-│   └── images.py
-└── tests/test_smoke.py
-```
+- New seller and message tools, an HTTP transport and a Docker image.
+- `haraj-mcp login` and a sign-in page replace copying tokens. The session renews itself.
+- Alerts for new messages and notifications through MCP Events.
+- **13 rarely used tools are off by default.** Set `HARAJ_MCP_TOOLSETS=all` to get them back.
+- `get_post_details` now returns the requested post. It used to return only similar posts, about
+  29 KB of them; `full=true` adds those.
+- Failed calls are now marked as MCP tool errors, and results are compact JSON.
+- `follow_user` is no longer retried. It is a toggle, so a retry could undo it.
 
 ## What changed in v0.2.0
 

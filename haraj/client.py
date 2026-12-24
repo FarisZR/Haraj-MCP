@@ -25,6 +25,7 @@ from haraj.constants import (
     SEC_CH_UA_PLATFORM_VERSION,
     USER_AGENT,
 )
+from haraj.errors import HarajAuthError, HarajError, HarajOutcomeUnknown
 from haraj.models import (
     LivestreamResponse,
     Post,
@@ -32,6 +33,8 @@ from haraj.models import (
 )
 from haraj.queries import (
     COMMENTS_QUERY,
+    DELETE_POST_MUTATION,
+    EDIT_POST_MUTATION,
     FOLLOW_USER_MUTATION,
     GET_LOCKER_SHIPMENT_OFFER_QUERY,
     GET_OUTGOING_BUY_REQUESTS_LIST_QUERY,
@@ -39,26 +42,42 @@ from haraj.queries import (
     GET_USER_MENTION_SUGGESTIONS_QUERY,
     IS_FOLLOWING_TAG_QUERY,
     IS_FOLLOWING_USER_QUERY,
+    LIST_CITIES_QUERY,
+    LIST_NEIGHBORHOODS_QUERY,
+    LOGIN_MUTATION,
     NOTES_QUERY,
+    OWN_POST_QUERY,
     POST_CONTACT_QUERY,
     POST_LIKE_INFO_QUERY,
     POSTS_QUERY,
     PROMOTED_POSTS_QUERY,
+    REFRESH_ACCESS_TOKEN_MUTATION,
     RELATED_TAGS_QUERY,
+    RESET_PASSWORD_MUTATION,
     SEARCH_QUERY,
     SELLERS_LIST_QUERY,
     SEARCH_SUGGEST_QUERY,
     SIMILAR_POSTS_QUERY,
     SUBMIT_GEO_LOCATION_MUTATION,
+    SUBMIT_POST_MUTATION,
+    TAG_SUGGEST_QUERY,
+    UPDATE_POST_MUTATION,
     USER_QUERY,
     USER_RATING_SUMMARY_QUERY,
+    USER_ROLES_QUERY,
+    VALIDATE_POST_QUERY,
 )
 
 log = logging.getLogger("haraj.client")
 
+_AUTH_REJECTED = (
+    "Haraj rejected the account session (HTTP {}). It may have ended. "
+    "check_auth says how to sign in again."
+)
 
-class HarajError(RuntimeError):
-    """Raised on transport or schema errors."""
+
+class _UnreadableAnswer(HarajError):
+    """An HTTP 200 that is neither a result nor a GraphQL error."""
 
 
 class HarajClient:
@@ -72,6 +91,7 @@ class HarajClient:
         max_interval: float = 2.5,
         max_retries: int = 4,
         timeout: float = 30.0,
+        transport: Optional[httpx.AsyncBaseTransport] = None,
     ) -> None:
         self._auth = auth
         self._max_pages = max_pages
@@ -80,6 +100,7 @@ class HarajClient:
         self._max_interval = max_interval
         self._max_retries = max_retries
         self._timeout = timeout
+        self._transport = transport
         self._client: Optional[httpx.AsyncClient] = None
 
     async def __aenter__(self) -> "HarajClient":
@@ -87,6 +108,7 @@ class HarajClient:
             timeout=self._timeout,
             headers=self._base_headers(),
             http2=False,
+            transport=self._transport,
         )
         return self
 
@@ -96,8 +118,11 @@ class HarajClient:
             self._client = None
 
     def _base_headers(self) -> dict[str, str]:
+        # Without a token (renewing from a refresh token only) send no header:
+        # an empty bearer value is not valid HTTP.
+        auth = {"authorization": self._auth.authorization_header()} if self._auth.jwt else {}
         return {
-            "authorization": self._auth.authorization_header(),
+            **auth,
             "lastRequestId": self._auth.last_request_id,
             "trackId": "",
             "Content-Type": "application/json",
@@ -141,10 +166,7 @@ class HarajClient:
 
             if resp.status_code != 200:
                 if resp.status_code in (401, 403):
-                    raise HarajError(
-                        f"Auth rejected ({resp.status_code}). JWT may be expired — "
-                        f"re-login to haraj.com.sa and refresh HARAJ_JWT."
-                    )
+                    raise HarajAuthError(_AUTH_REJECTED.format(resp.status_code))
                 if resp.status_code == 429 and attempt < self._max_retries:
                     await self._sleep_backoff(attempt, base=5.0)
                     continue
@@ -153,10 +175,63 @@ class HarajClient:
                     continue
                 raise HarajError(f"GraphQL HTTP {resp.status_code}: {resp.text[:300]}")
 
+            return self._unwrap(resp)
+
+    def _unwrap(self, resp: httpx.Response) -> dict:
+        """Read `data` from a 200 answer and remember its request id."""
+        request_id = resp.headers.get("requestId")
+        if request_id and self._client is not None:
+            # The site chains calls: each sends the id of the one before.
+            self._client.headers["lastRequestId"] = request_id
+        if not resp.content.strip():
+            # Observed live: a query the schema does not accept gets an empty 200.
+            raise HarajError(
+                "Haraj returned an empty answer. It does this when an argument has a "
+                "type or value its API does not accept."
+            )
+        try:
             data = resp.json()
-            if "errors" in data and data["errors"]:
-                raise HarajError(f"GraphQL errors: {data['errors']}")
-            return data.get("data") or {}
+        except ValueError as exc:
+            raise _UnreadableAnswer("Haraj returned something that is not JSON.") from exc
+        if not isinstance(data, dict):
+            raise _UnreadableAnswer("Haraj returned an unexpected answer.")
+        if data.get("errors"):
+            raise HarajError(f"GraphQL errors: {data['errors']}")
+        return data.get("data") or {}
+
+    async def _mutate(self, query_name: str, query: str, variables: dict) -> Any:
+        """POST a write exactly once.
+
+        Retrying a write whose answer was lost can publish a listing twice,
+        so anything that leaves the result in doubt raises
+        HarajOutcomeUnknown and is left to the caller.
+        """
+        if self._client is None:
+            raise HarajError("HarajClient must be used as an async context manager.")
+        url = GRAPHQL_ENDPOINT.format(queryName=query_name)
+        try:
+            resp = await self._client.post(url, json={"query": query, "variables": variables})
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            raise HarajError("Could not connect to Haraj. Nothing was changed.") from exc
+        except httpx.HTTPError as exc:
+            raise HarajOutcomeUnknown(
+                f"Haraj did not answer {query_name} ({type(exc).__name__})."
+            ) from exc
+        if resp.status_code in (401, 403):
+            raise HarajAuthError(_AUTH_REJECTED.format(resp.status_code))
+        if resp.status_code == 429:
+            raise HarajError("Haraj is rate limiting this account. Nothing was changed.")
+        if resp.status_code >= 500:
+            raise HarajOutcomeUnknown(f"Haraj answered {query_name} with HTTP {resp.status_code}.")
+        if resp.status_code != 200:
+            raise HarajError(f"Haraj refused {query_name} with HTTP {resp.status_code}.")
+        try:
+            payload = self._unwrap(resp)
+        except _UnreadableAnswer as exc:
+            raise HarajOutcomeUnknown(f"Haraj's answer to {query_name} could not be read.") from exc
+        if payload.get(query_name) is None:
+            raise HarajOutcomeUnknown(f"Haraj's answer to {query_name} had no result.")
+        return payload[query_name]
 
     async def _jitter(self) -> None:
         delay = random.uniform(self._min_interval, self._max_interval)
@@ -453,11 +528,11 @@ class HarajClient:
 
     # 15. followUser — mutation.
     async def follow_user(self, username: str) -> bool:
-        payload = await self._query(
+        # A toggle: a blind retry would undo itself.
+        return bool(await self._mutate(
             "followUser", FOLLOW_USER_MUTATION,
             {"token": self._auth.jwt, "username": username},
-        )
-        return bool(payload.get("followUser"))
+        ))
 
     # 16. submitGeoLocation — mutation.
     async def submit_geo_location(self, lat: float, lon: float) -> bool:
@@ -502,6 +577,96 @@ class HarajClient:
             "getUserMentionSuggestions", GET_USER_MENTION_SUGGESTIONS_QUERY, {}
         )
         return payload.get("getUserMentionSuggestions") or []
+
+    # =========================================================================
+    # Seller operations (v0.6.0). Contracts and evidence: docs/HARAJ_API.md.
+    # =========================================================================
+
+    async def own_posts(self, username: str, *, page: int = 0, limit: int = 20) -> dict:
+        payload = await self._query(
+            "posts", POSTS_QUERY,
+            {"authorUsername": username, "page": page, "limit": limit},
+        )
+        return payload.get("posts") or {}
+
+    async def post_by_id(self, post_id: int) -> Optional[dict]:
+        payload = await self._query("posts", OWN_POST_QUERY, {"id": [post_id]})
+        for item in (payload.get("posts") or {}).get("items") or []:
+            if item and int(item.get("id") or 0) == post_id:
+                return item
+        return None
+
+    async def user_roles(self) -> dict:
+        payload = await self._query("userRoles", USER_ROLES_QUERY, {"token": self._auth.jwt})
+        return payload.get("userRoles") or {}
+
+    async def validate_post(self, listing: dict) -> dict:
+        """Haraj's own dry run. `listing` uses submitPost argument names."""
+        payload = await self._query("validatePost", VALIDATE_POST_QUERY, {
+            "token": self._auth.jwt,
+            "carExtraInfo": listing.get("CarExtraInfo"),
+            **{k: listing.get(k) for k in (
+                "title", "bodyTEXT", "contact", "tags", "imagesList",
+                "lat", "lon", "price", "locationInfoSource",
+            )},
+        })
+        return payload.get("validatePost") or {}
+
+    async def submit_post(self, listing: dict) -> dict:
+        return await self._mutate(
+            "submitPost", SUBMIT_POST_MUTATION, {"token": self._auth.jwt, **listing}
+        )
+
+    async def edit_post(self, post_id: int, changes: dict) -> dict:
+        """`changes` holds only the arguments to change, as the web client does."""
+        return await self._mutate(
+            "editPost", EDIT_POST_MUTATION,
+            {"token": self._auth.jwt, "id": post_id, **changes},
+        )
+
+    async def delete_post(self, post_id: int, reason: str) -> dict:
+        return await self._mutate(
+            "deletePost", DELETE_POST_MUTATION,
+            {"token": self._auth.jwt, "id": post_id, "reason": reason},
+        )
+
+    async def bump_post(self, post_id: int) -> dict:
+        return await self._mutate(
+            "updatePost", UPDATE_POST_MUTATION, {"token": self._auth.jwt, "id": post_id}
+        )
+
+    async def list_cities(self, province_id: int) -> list[dict]:
+        payload = await self._query("ListCities", LIST_CITIES_QUERY, {"provinceId": province_id})
+        return payload.get("ListCities") or []
+
+    async def list_neighborhoods(self, city_id: int) -> list[dict]:
+        payload = await self._query(
+            "ListNeighborhoods", LIST_NEIGHBORHOODS_QUERY, {"cityId": city_id}
+        )
+        return payload.get("ListNeighborhoods") or []
+
+    async def tag_suggest(self, keyword: str) -> dict:
+        payload = await self._query("tagSuggest", TAG_SUGGEST_QUERY, {"keyword": keyword})
+        return payload.get("tagSuggest") or {}
+
+    async def refresh_access_token(self, refresh_token: str) -> dict:
+        """The site's own session renewal. Sent once; it may rotate the token."""
+        return await self._mutate(
+            "refreshAccessToken", REFRESH_ACCESS_TOKEN_MUTATION, {"refreshToken": refresh_token}
+        )
+
+    async def login(self, username: str, password: str) -> dict:
+        """The site's sign-in form. `password` may be a code from send_sms_code."""
+        return await self._mutate("login", LOGIN_MUTATION, {
+            "username": username, "password": password, "oldToken": "",
+        })
+
+    async def send_sms_code(self, username_or_mobile: str) -> dict:
+        """The site's "forgot password" step: Haraj texts a code to the account's
+        phone, and the site then signs in with it in place of the password."""
+        return await self._mutate(
+            "resetPassword", RESET_PASSWORD_MUTATION, {"mobile": username_or_mobile}
+        )
 
     # =========================================================================
     # Non-GraphQL: livestream REST endpoint

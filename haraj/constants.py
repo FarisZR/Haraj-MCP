@@ -62,3 +62,49 @@ SAUDI_REGIONS: dict[str, str] = {
 }
 
 ALL_REGIONS_KEY = "all"  # sentinel: empty list in the GraphQL variables = no region filter
+
+
+# --- seller side (v0.6.0) ---
+
+# Multipart `images[]` upload used by the web posting form.
+IMAGE_UPLOAD_ENDPOINT = (
+    "https://k1mctje3wh.execute-api.eu-west-1.amazonaws.com/release/upload"
+)
+
+# Private-message REST API used by both the web and Android clients.
+CHAT_API_BASE = "https://api-chat.haraj.com.sa/chat/"
+
+# Province ids accepted by ListCities. The clients hard-code this list.
+PROVINCES: dict[int, tuple[str, str]] = {
+    6: ("الرياض", "Riyadh"),
+    11: ("مكة المكرمة", "Makkah"),
+    13: ("الشرقية", "Eastern Region"),
+    5: ("القصيم", "Qassim"),
+    8: ("عسير", "Aseer"),
+    7: ("المدينة", "Madinah"),
+    4: ("حائل", "Hail"),
+    3: ("تبوك", "Tabouk"),
+    10: ("جازان", "Jazan"),
+    12: ("نجران", "Najran"),
+    9: ("الباحة", "Bahah"),
+    1: ("الحدود الشمالية", "Northern borders"),
+    2: ("الجوف", "Jouf"),
+    2001: ("البحرين", "Bahrain"),
+    2002: ("الإمارات", "UAE"),
+    2003: ("الكويت", "Kuwait"),
+}
+
+# Listing category -> the root tag the web posting form files it under.
+# Real estate and jobs are left out: they need licence/registration fields
+# this client does not implement.
+CATEGORY_TAGS: dict[str, str] = {
+    "car": "حراج السيارات",
+    "motorcycle": "دبابات",
+    "car_parts": "قطع غيار",
+    "truck": "شاحنات ومعدات ثقيلة",
+    "animal": "مواشي وحيوانات وطيور",
+    "device": "حراج الأجهزة",
+    "furniture": "اثاث",
+    "service": "خدمات",
+    "other": "كل الحراج",
+}
