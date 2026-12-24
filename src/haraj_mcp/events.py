@@ -132,6 +132,7 @@ class EventHub:
         path: Path,
         *,
         names: Iterable[str],
+        owner: str = "",
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.names = [name for name in EVENTS if name in set(names)]
@@ -139,12 +140,16 @@ class EventHub:
         self._lock = asyncio.Lock()
         self.changed = asyncio.Event()  # a new subscription, for the watcher
         self._due = asyncio.Event()  # a new outbox entry, for the sender
-        self._state: dict[str, Any] = {"subscriptions": {}, "outbox": [], "watch": {}}
+        self._state: dict[str, Any] = {"owner": owner, "subscriptions": {}, "outbox": [], "watch": {}}
         try:
-            self._state.update(json.loads(path.read_text(encoding="utf-8")))
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            if saved["owner"] == owner:
+                self._state.update(saved)
+            else:  # a new HARAJ_MCP_TOKEN also ends the alerts set up with the old one
+                log.warning("Dropping subscriptions made with another HARAJ_MCP_TOKEN")
         except FileNotFoundError:
             pass
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, KeyError, TypeError) as exc:
             log.error("Event state is unreadable, starting empty: %s", type(exc).__name__)
 
     # ---- state
@@ -172,6 +177,7 @@ class EventHub:
         """
         if not found and watch == self._state["watch"]:
             return
+        before = {**self._state, "outbox": list(self._state["outbox"])}
         for name, key, when, data in found:
             for sub_id, sub in self.active(name).items():
                 if any(data.get(k) != v for k, v in sub["arguments"].items()):
@@ -188,7 +194,11 @@ class EventHub:
             log.warning("Dropping the %d oldest undelivered events", dropped)
             del self._state["outbox"][:dropped]
         self._state["watch"] = watch
-        self._save()
+        try:
+            self._save()
+        except BaseException:
+            self._state = before  # so the next look finds the same news again
+            raise
         self._due.set()
 
     # ---- protocol

@@ -76,6 +76,10 @@ _AUTH_REJECTED = (
 )
 
 
+class _UnreadableAnswer(HarajError):
+    """An HTTP 200 that is neither a result nor a GraphQL error."""
+
+
 class HarajClient:
     def __init__(
         self,
@@ -188,9 +192,9 @@ class HarajClient:
         try:
             data = resp.json()
         except ValueError as exc:
-            raise HarajError("Haraj returned something that is not JSON.") from exc
+            raise _UnreadableAnswer("Haraj returned something that is not JSON.") from exc
         if not isinstance(data, dict):
-            raise HarajError("Haraj returned an unexpected answer.")
+            raise _UnreadableAnswer("Haraj returned an unexpected answer.")
         if data.get("errors"):
             raise HarajError(f"GraphQL errors: {data['errors']}")
         return data.get("data") or {}
@@ -221,7 +225,10 @@ class HarajClient:
             raise HarajOutcomeUnknown(f"Haraj answered {query_name} with HTTP {resp.status_code}.")
         if resp.status_code != 200:
             raise HarajError(f"Haraj refused {query_name} with HTTP {resp.status_code}.")
-        payload = self._unwrap(resp)
+        try:
+            payload = self._unwrap(resp)
+        except _UnreadableAnswer as exc:
+            raise HarajOutcomeUnknown(f"Haraj's answer to {query_name} could not be read.") from exc
         if payload.get(query_name) is None:
             raise HarajOutcomeUnknown(f"Haraj's answer to {query_name} had no result.")
         return payload[query_name]

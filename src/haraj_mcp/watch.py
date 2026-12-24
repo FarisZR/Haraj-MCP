@@ -113,9 +113,11 @@ class Watcher:
                 changed = True
                 number = known.get("number")
                 if not first:
-                    new, number = await self._new_messages(chat, uid, row, topic_id, number)
+                    new, number = await self._new_messages(
+                        chat, uid, row, topic_id, number, known.get("unread") or 0)
                     found += new
-                topics[topic_id] = {"mark": mark, "number": number}
+                topics[topic_id] = {"mark": mark, "number": number,
+                                    "unread": _number(row.get("unread")) or 0}
             cursor = page.get("last_key")
             # Newest first: once a whole page is unchanged, so is the rest.
             if first or not changed or not cursor:
@@ -123,7 +125,8 @@ class Watcher:
         return found
 
     async def _new_messages(
-        self, chat: HarajChat, uid: int, row: dict, topic_id: str, number: int | None
+        self, chat: HarajChat, uid: int, row: dict, topic_id: str, number: int | None,
+        unread_before: int,
     ) -> tuple[Found, int | None]:
         """The messages after `number`, and the highest number there is now."""
         data = await chat.messages(topic_id, limit=50)
@@ -136,6 +139,10 @@ class Watcher:
             # First change here since the watch began. The conversation may be
             # old, and its unread count tells which messages are new.
             unread = _number(row.get("unread")) or 0
+            if unread > unread_before:
+                unread -= unread_before
+            elif unread == unread_before and messages and messages[-1].get("from_id") == uid:
+                unread = 0  # only the seller wrote
             incoming = incoming[-unread:] if unread > 0 else []
         incoming = [m for m in incoming if not m.get("is_deleted")]
         highest = max([int(m["seq_id"]) for m in messages] + [number or 0]) or None

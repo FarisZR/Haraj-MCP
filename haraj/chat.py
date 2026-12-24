@@ -102,10 +102,13 @@ class HarajChat:
 
     async def send_text(self, topic_id: str, text: str) -> dict:
         # The web client sends an empty session id until its websocket opens.
-        return await self._call("POST", f"{self._topic(topic_id)}/messages", json={
+        data = await self._call("POST", f"{self._topic(topic_id)}/messages", json={
             "content": {"type": "text/plain", "payload": {"text": text}},
             "session_id": "",
         })
+        if not data.get("message") or not isinstance(data["message"], dict):
+            raise HarajOutcomeUnknown("Haraj's answer does not show the sent message.")
+        return data
 
     async def mark_read(self, topic_id: str, last_seq_id: int) -> None:
         await self._call(

@@ -11,8 +11,8 @@ handling, events with signed callbacks, stdio, and the HTTP
 transport with the MCP SDK's own OAuth client.
 
 `.github/workflows/ci.yml` runs them on every push, then publishes
-`ghcr.io/fariszr/haraj-mcp` for AMD64 and ARM64: `latest` from `main`, plus a tag per branch, commit
-and `v*` release.
+`ghcr.io/fariszr/haraj-mcp` for AMD64 and ARM64: `latest` from `main`, plus a tag per branch
+(`branch-…`), commit (`sha-…`) and `v*` release.
 
 ## Layout
 

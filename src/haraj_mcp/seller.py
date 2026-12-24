@@ -382,7 +382,7 @@ async def create_listing(
             if not check.get("status"):
                 reason = check.get("notValidReason") or "no reason given"
                 raise HarajError(f"Haraj would reject this listing: {reason}")
-            return _preview("create", listing, _drop_empty({
+            return _preview("create", {"account": user_id(auth), "listing": listing}, _drop_empty({
                 "title": listing["title"],
                 "description": listing["bodyTEXT"],
                 "price_sar": price,
@@ -399,7 +399,8 @@ async def create_listing(
                 "The seller has to accept seller_must_pledge from the preview. Ask them, then "
                 "set seller_accepts_pledges=true."
             )
-        confirmations.redeem("create", listing, confirmation_code)
+        confirmations.redeem(
+            "create", {"account": user_id(auth), "listing": listing}, confirmation_code)
         result = await client.submit_post(listing)
 
     new_id, reason = result.get("postId"), result.get("notValidReason")
@@ -592,7 +593,7 @@ async def send_message(
     uid = user_id(auth)
     if to_user_id == uid:
         raise ValueError("to_user_id is this account.")
-    payload = {"to": conversation_id or to_user_id, "text": text}
+    payload = {"account": uid, "to": conversation_id or to_user_id, "text": text}
     if confirmation_code is None:
         return _preview("message", payload, {
             "to": await _recipient(auth, uid, conversation_id, to_user_id), "text": text,

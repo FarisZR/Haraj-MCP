@@ -150,6 +150,17 @@ def test_page_stops_guessing_and_other_accounts(signed_out):
     assert asyncio.run(auth.current_auth()).jwt == make_jwt()
 
 
+def test_parallel_guesses_do_not_get_extra_tries(signed_out):
+    async def scenario(pages, browser):
+        link = pages.new_link()
+        wrong = {"username": "seller", "secret": "wrong", "action": "login"}
+        return await asyncio.gather(*(browser.post(link, data=wrong) for _ in range(9)))
+
+    answers = page(scenario)
+    assert sorted(a.status_code for a in answers) == [200] * 5 + [404] * 4
+    assert len(signed_out.sent("login")) == 5
+
+
 def test_http_server_hands_out_the_link(signed_out):
     app = create_app(HTTPConfig("127.0.0.1", 8123, None))
 

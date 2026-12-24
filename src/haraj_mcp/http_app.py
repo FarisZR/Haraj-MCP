@@ -8,6 +8,7 @@ leaves the server.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import hmac
 import logging
 import os
@@ -140,7 +141,7 @@ def create_app(
     app.router.routes.append(Route("/healthz", health))
     base_url = config.public_url
     if base_url is None and config.host in LOOPBACK:
-        base_url = f"http://127.0.0.1:{config.port}"
+        base_url = f"http://{'[::1]' if config.host == '::1' else config.host}:{config.port}"
     if base_url:
         pages = SignInPages(base_url, server.env_path)
         server.sign_in_help = lambda: {
@@ -172,6 +173,7 @@ def _add_events(
     hub = EventHub(
         load_credentials(server.env_path).session_file.with_name("events.json"),
         names=[*names, "session.ended"], transport=transport,
+        owner=hashlib.sha256(f"haraj-mcp events\0{config.token}".encode()).hexdigest(),
     )
     watcher = Watcher(hub, server.env_path, config.poll_seconds)
     server.advertise_events()

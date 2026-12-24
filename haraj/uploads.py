@@ -140,10 +140,10 @@ async def upload_image(
         payload = {}
     if isinstance(payload, list):
         payload = payload[0] if payload else {}
-    url = payload.get("url") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        payload = {}
+    url = payload.get("url")
     if resp.status_code != 200 or payload.get("status") not in (200, "200") or not url:
-        reason = ""
-        if isinstance(payload, dict):
-            reason = str(payload.get("errorMessage") or payload.get("detail") or "")
+        reason = str(payload.get("errorMessage") or payload.get("detail") or "")
         raise HarajError(f"Image upload failed (HTTP {resp.status_code}). {reason[:200]}".strip())
     return str(url)

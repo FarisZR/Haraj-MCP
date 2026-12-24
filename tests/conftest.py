@@ -13,13 +13,14 @@ import httpx
 import pytest
 
 ME, OTHER = 1001, 2002
+EXPIRES = int(time.time()) + 9 * 86400  # one value, so equal claims make equal tokens
 
 
 def make_jwt(**claims: Any) -> str:
     def part(value: dict) -> str:
         return base64.urlsafe_b64encode(json.dumps(value).encode()).rstrip(b"=").decode()
 
-    claims = {"id": ME, "exp": int(time.time()) + 9 * 86400, **claims}
+    claims = {"id": ME, "exp": EXPIRES, **claims}
     return f"{part({'alg': 'HS256', 'typ': 'JWT'})}.{part(claims)}.c2ln"
 
 
@@ -31,6 +32,7 @@ def isolated(monkeypatch, tmp_path):
         if name.startswith(("HARAJ_", "LAST_REQUEST_ID")):
             monkeypatch.delenv(name)
     monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").touch()  # found first, so a developer's real one is never read
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     real = httpx.AsyncHTTPTransport.handle_async_request

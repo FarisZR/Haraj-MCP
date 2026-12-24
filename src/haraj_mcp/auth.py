@@ -24,9 +24,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import httpx
+
 from haraj.auth import AuthError, HarajAuth, _decode_jwt_payload
 from haraj.client import HarajClient
-from haraj.errors import HarajError
+from haraj.errors import HarajError, HarajOutcomeUnknown
 
 log = logging.getLogger("haraj_mcp.auth")
 
@@ -39,7 +41,7 @@ NOT_SIGNED_IN = "Not signed in to Haraj. check_auth says how to sign in."
 _KEYS = ("HARAJ_JWT", "HARAJ_REFRESH_TOKEN", "LAST_REQUEST_ID", "HARAJ_SESSION_FILE")
 
 _renew_lock = asyncio.Lock()
-_renew_failed: dict[str, tuple[float, str]] = {}  # refresh token -> (when, why)
+_renew_failed: dict[str, tuple[float, str, bool]] = {}  # refresh token -> (when, why, refused by Haraj)
 
 
 @dataclass
@@ -185,7 +187,9 @@ async def current_auth(env_path: Path | str | None = None) -> HarajAuth:
             if _needs_renewal(access):
                 access = await _renew(creds, access, refresh)
     if seconds_left(access) == 0:
-        why = _renew_failed.get(refresh, (0, ""))[1]
+        _, why, refused = _renew_failed.get(refresh, (0, "", True))
+        if not refused:  # not signed out, so do not say so
+            raise HarajError(f"The Haraj session could not be renewed yet: {why}")
         raise AuthError(
             "The Haraj session has ended. check_auth says how to sign in again."
             + (f" Renewal failed: {why}" if why else "")
@@ -194,10 +198,16 @@ async def current_auth(env_path: Path | str | None = None) -> HarajAuth:
 
 
 async def _renew(creds: Credentials, access: str, refresh: str) -> str:
-    failed_at, _ = _renew_failed.get(refresh, (0.0, ""))
+    failed_at = _renew_failed.get(refresh, (0.0,))[0]
     if time.time() - failed_at < RENEW_RETRY_SECONDS:
         return access
-    check_writable(creds.session_file)
+    try:
+        check_writable(creds.session_file)
+    except AuthError as exc:
+        if seconds_left(access) == 0:
+            raise
+        log.warning("The Haraj session cannot be renewed: %s", exc)
+        return access
     try:
         async with HarajClient(HarajAuth(jwt=access)) as client:
             result = await client.refresh_access_token(refresh)
@@ -209,9 +219,13 @@ async def _renew(creds: Credentials, access: str, refresh: str) -> str:
         newer, _ = session_tokens(creds)
         if newer != access:
             return newer  # another process sharing the session file got there first
-        _renew_failed[refresh] = (time.time(), str(exc)[:200])
+        no_answer = isinstance(exc, HarajOutcomeUnknown) or isinstance(exc.__cause__, httpx.HTTPError)
+        _renew_failed[refresh] = (time.time(), str(exc)[:200], not no_answer)
         log.warning("Haraj session renewal failed: %s", str(exc)[:200])
         return access
+    newer = session_tokens(creds)
+    if newer != (access, refresh):
+        return newer[0]  # someone signed in meanwhile, maybe to another account
     username = saved_session(creds).get("username")
     save_session(creds, new_access, result.get("refreshToken") or refresh, username)
     _renew_failed.pop(refresh, None)

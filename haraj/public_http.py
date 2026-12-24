@@ -69,10 +69,13 @@ async def public_request(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> AsyncIterator[httpx.Response]:
     """One request to a public https URL. Redirects are never followed."""
-    host, port = check_https_url(url)
-    address = await _public_address(host, port)
+    _, port = check_https_url(url)
     try:
-        pinned = httpx.URL(url).copy_with(host=address, fragment=None)
+        original = httpx.URL(url)
+        # The ASCII form of names like bücher.example, for DNS, TLS and Host alike.
+        host = original.raw_host.decode("ascii")
+        address = await _public_address(host, port)
+        pinned = original.copy_with(host=address, fragment=None)
     except httpx.InvalidURL as exc:
         raise UnsafeURL("The URL is not valid.") from exc
     extensions: dict[str, Any] = {"sni_hostname": host}
@@ -81,6 +84,6 @@ async def public_request(
     ) as client:
         async with client.stream(
             method, pinned, content=content, extensions=extensions,
-            headers={"Host": host if port == 443 else f"{host}:{port}", **headers},
+            headers={"Host": original.netloc.decode("ascii"), **headers},
         ) as response:
             yield response

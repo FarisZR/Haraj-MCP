@@ -232,7 +232,8 @@ def test_only_new_incoming_messages_are_sent_once(watching, haraj, receiver):
     assert watching([topic("a", unread=2)], old) == []  # what was there before subscribing
     assert watching([topic("a", unread=2)], old) == []
     mine, theirs = chat_message(3, ME), chat_message(4, text="أقدر أشوفها اليوم؟")
-    assert watching([topic("b", unread=1)], [*old, mine]) != []  # unread says one is new
+    # Only the seller wrote. The two unread messages are not news.
+    assert watching([topic("b", unread=2)], [*old, mine]) == []
     (event,) = watching([topic("c", unread=1)], [*old, mine, theirs])
     assert event["conversation_id"] == "t1" and event["message_id"] == "4"
     assert event["from"] == "buyer" and event["text"] == "أقدر أشوفها اليوم؟"
@@ -241,6 +242,28 @@ def test_only_new_incoming_messages_are_sent_once(watching, haraj, receiver):
     body = json.loads(receiver.events[-1].content)
     assert body["timestamp"] == "2026-12-24T10:00:00Z"
     assert not [name for name, _ in haraj.calls if not name.startswith("GET")]
+
+
+def test_first_change_counts_only_what_was_added(watching):
+    messages = [chat_message(n) for n in range(1, 5)]
+    assert watching([topic("a", unread=2)], messages[:2]) == []
+    assert [e["message_id"] for e in watching([topic("b", unread=3)], messages[:3])] == ["3"]
+
+
+def test_new_token_drops_old_subscriptions(tmp_path, receiver):
+    subscribe(make_hub(tmp_path, receiver, owner="old"))
+    assert make_hub(tmp_path, receiver, owner="old").active()
+    assert not make_hub(tmp_path, receiver, owner="new").active()
+
+
+def test_failed_save_is_tried_again(watching, monkeypatch):
+    messages = [chat_message(1), chat_message(2)]
+    watching([topic("a")], messages[:1])
+    with monkeypatch.context() as patch:
+        patch.setattr(events, "write_private_json", lambda *_: (_ for _ in ()).throw(OSError("full")))
+        with pytest.raises(OSError):
+            watching([topic("b", 1)], messages)
+    assert [e["message_id"] for e in watching([topic("b", 1)], messages)] == ["2"]
 
 
 def test_new_and_reappearing_conversations(watching):

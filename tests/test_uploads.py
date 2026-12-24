@@ -99,6 +99,9 @@ def test_download_is_pinned_and_redirects_are_rechecked(monkeypatch):
     with pytest.raises(uploads.ImageError, match="non-public"):
         asyncio.run(uploads.image_from_url("https://cdn.test/bad", transport=transport))
     assert len(seen) == 2
+    resolve(monkeypatch, {"xn--bcher-kva.test": ["93.184.215.14"]})
+    assert asyncio.run(uploads.image_from_url("https://bücher.test:8443/ok", transport=transport))
+    assert seen[2].headers["host"] == "xn--bcher-kva.test:8443"
 
 
 def test_upload_contract():
@@ -117,3 +120,10 @@ def test_upload_contract():
 def test_tool_wants_exactly_one_source():
     for kwargs in ({}, {"url": "https://x.test/a", "path": "b"}):
         assert "exactly one" in asyncio.run(seller.upload_listing_photo(**kwargs))["error"]
+
+
+@pytest.mark.parametrize("payload", [None, 5, ["x"], []])
+def test_odd_upload_answers_are_errors(payload):
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=payload))
+    with pytest.raises(HarajError, match="Image upload failed"):
+        asyncio.run(uploads.upload_image(b"x", transport=transport))

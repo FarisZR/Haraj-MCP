@@ -71,7 +71,7 @@ def _full(post: Post) -> dict:
 async def _auth_or_error(auth_path) -> tuple[HarajAuth | None, dict | None]:
     try:
         return await current_auth(auth_path), None
-    except AuthError as exc:
+    except (AuthError, HarajError) as exc:
         return None, {"ok": False, "error": str(exc)}
 
 
@@ -499,7 +499,7 @@ async def check_auth(auth_path: str | None = None) -> dict:
         auth = await current_auth(auth_path)
         creds = load_credentials(auth_path)
         saved = saved_session(creds)
-    except AuthError as exc:
+    except (AuthError, HarajError) as exc:
         return {"ok": False, "error": str(exc)}
     status = jwt_status(auth.jwt)
     if status.get("ok"):

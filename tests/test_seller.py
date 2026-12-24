@@ -7,7 +7,7 @@ import asyncio
 import httpx
 import pytest
 
-from conftest import ME, OTHER, raw_post
+from conftest import ME, OTHER, make_jwt, raw_post
 from haraj_mcp import seller
 from haraj_mcp.confirm import ConfirmationError, Confirmations
 
@@ -74,6 +74,7 @@ def test_code_is_bound_to_content_and_single_use(haraj):
 
 @pytest.mark.parametrize("failure", [
     httpx.ReadTimeout("late"), httpx.Response(502), httpx.Response(200, json={"data": {}}),
+    httpx.Response(200, text="<html>"), httpx.Response(200, json=[]),
 ])
 def test_lost_answer_is_reported_and_never_retried(haraj, failure):
     haraj.answers["submitPost"] = failure
@@ -235,6 +236,27 @@ def test_message_with_lost_answer(haraj):
     haraj.chat[("POST", path)] = httpx.ReadTimeout("late")
     out = confirm(seller.send_message, text="hello", conversation_id="t1")
     assert out["outcome"] == "unknown" and len(haraj.sent(f"POST {path}")) == 1
+    for unclear in (httpx.Response(200), httpx.Response(200, text="<html>"), {}):
+        haraj.chat[("POST", path)] = unclear
+        out = confirm(seller.send_message, text="hello", conversation_id="t1")
+        assert out["outcome"] == "unknown" and "status" not in out
+
+
+def test_code_does_not_survive_an_account_switch(haraj, monkeypatch):
+    haraj.chat[("GET", f"users/{ME}/topics")] = {"topics": [TOPIC]}
+    message = {"text": "hello", "conversation_id": "t1"}
+    codes = [run(seller.send_message(**message))["confirmation_code"],
+             run(seller.create_listing(**LISTING))["confirmation_code"]]
+    monkeypatch.setenv("HARAJ_JWT", make_jwt(n=2))  # the same account, renewed
+    seller.confirmations.redeem("message", {"account": ME, "to": "t1", "text": "hello"}, codes[0])
+    codes[0] = run(seller.send_message(**message))["confirmation_code"]
+    monkeypatch.setenv("HARAJ_JWT", make_jwt(id=3003))
+    refused = [
+        run(seller.send_message(**message, confirmation_code=codes[0])),
+        run(seller.create_listing(**LISTING, confirmation_code=codes[1], seller_accepts_pledges=True)),
+    ]
+    assert all("differ from the preview" in out["error"] for out in refused)
+    assert not haraj.sent("submitPost") and not [c for c, _ in haraj.calls if c.startswith("POST")]
 
 
 def test_chat_errors_are_readable(haraj):

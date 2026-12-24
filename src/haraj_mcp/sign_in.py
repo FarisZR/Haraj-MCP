@@ -20,7 +20,7 @@ import html
 import logging
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -108,6 +108,7 @@ class _Link:
     attempts: int = 0
     codes: int = 0
     username: str = ""  # set once a code was sent
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 _CSS = """
@@ -179,17 +180,25 @@ class SignInPages:
 
     async def handle(self, request: Request) -> Response:
         token = request.path_params["token"]
-        link = self._links.get(token)
-        if link is None or link.expires <= time.monotonic():
-            return _page(
-                "<h1>This link has expired</h1><p>Ask your assistant to check the Haraj "
-                "sign-in again to get a new one.</p>", 404)
-        if request.method != "POST":
+        link = self._live(token)
+        if link and request.method != "POST":
             return self._form(link)
-
-        body = await read_limited(request, MAX_FORM_BYTES)
-        if body is None:
+        body = await read_limited(request, MAX_FORM_BYTES) if link else b""
+        if link and body is None:
             return self._form(link, "That was too long.")
+        if link:
+            async with link.lock:  # one try at a time, and only while the link still counts
+                if self._live(token):
+                    return await self._submit(token, link, body or b"")
+        return _page(
+            "<h1>This link has expired</h1><p>Ask your assistant to check the Haraj "
+            "sign-in again to get a new one.</p>", 404)
+
+    def _live(self, token: str) -> _Link | None:
+        link = self._links.get(token)
+        return link if link and link.expires > time.monotonic() else None
+
+    async def _submit(self, token: str, link: _Link, body: bytes) -> Response:
         fields = parse_qs(body.decode("utf-8", "replace"))
         username = fields.get("username", [""])[0].strip()
         secret = fields.get("secret", [""])[0]

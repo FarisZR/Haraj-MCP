@@ -108,9 +108,35 @@ def test_expired_and_unrenewable(renewable, monkeypatch):
 def test_unwritable_place_does_not_spend_the_refresh_token(renewable, monkeypatch):
     haraj, _ = renewable
     monkeypatch.setenv("HARAJ_SESSION_FILE", "/proc/haraj/session.json")
+    assert asyncio.run(auth.current_auth()).jwt == make_jwt(exp=SOON)  # still good for a while
+    monkeypatch.setenv("HARAJ_JWT", make_jwt(exp=1))
     with pytest.raises(AuthError, match="Cannot write"):
         asyncio.run(auth.current_auth())
     assert not haraj.sent("refreshAccessToken")
+
+
+def test_expired_while_haraj_is_unreachable_is_not_a_sign_out(renewable, monkeypatch):
+    haraj, _ = renewable
+    monkeypatch.setenv("HARAJ_JWT", make_jwt(exp=1))
+    for failure in (httpx.ConnectError("down"), httpx.Response(502)):
+        auth._renew_failed.clear()
+        haraj.answers["refreshAccessToken"] = failure
+        with pytest.raises(HarajError, match="could not be renewed yet"):
+            asyncio.run(auth.current_auth())
+
+
+def test_signing_in_during_a_renewal_wins(renewable):
+    haraj, session = renewable
+    creds = auth.load_credentials()
+
+    def slow(_request):
+        auth.save_session(creds, make_jwt(id=7), "refresh-7", "other")  # haraj-mcp login
+        return httpx.Response(200, json={"data": {"refreshAccessToken": {
+            "accessToken": make_jwt(n=2), "refreshToken": "refresh-2"}}})
+
+    haraj.answers["refreshAccessToken"] = slow
+    assert auth.user_id(asyncio.run(auth.current_auth())) == 7
+    assert json.loads(session.read_text())["refresh_token"] == "refresh-7"
 
 
 def test_another_process_renewed_first(renewable):
