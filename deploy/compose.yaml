@@ -36,6 +36,8 @@ services:
       # The tunnel signs in for ChatGPT, so ChatGPT needs no OAuth.
       MCP_EXTRA_HEADERS: "Authorization: Bearer ${HARAJ_MCP_TOKEN}"
       MCP_OAUTH_DISCOVERY: disabled
+      # Without this it stays "not ready" when it starts first, e.g. after a reboot.
+      MCP_STARTUP_WAIT_TIMEOUT: 10m
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
       interval: 30s
