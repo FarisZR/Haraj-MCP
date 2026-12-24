@@ -37,3 +37,12 @@ tmp/
 dist/
 build/
 pip-wheel-metadata/
+# Haraj session store, APKs and decompiled output: never commit
+session.json
+events.json
+.haraj-session-*
+*.apk
+*.xapk
+*.apkm
+*.dex
+jadx-out/

@@ -11,17 +11,21 @@ For each tool, the `full=True` opt-in flag returns the entire pydantic
 
 from __future__ import annotations
 
-import asyncio
-import json
 import logging
-from pathlib import Path
-from typing import Any
 
 from haraj.client import HarajClient, HarajError
 from haraj.images import image_urls
 from haraj.models import Post
 
-from haraj_mcp.auth import AuthError, HarajAuth, jwt_status, load_auth_from_env
+from haraj_mcp.auth import (
+    AuthError,
+    HarajAuth,
+    current_auth,
+    jwt_status,
+    load_credentials,
+    saved_session,
+)
+from haraj_mcp.seller import listing_summary
 
 log = logging.getLogger("haraj_mcp.tools")
 
@@ -64,9 +68,9 @@ def _full(post: Post) -> dict:
 # Auth bootstrap
 # -------------------------------------------------------------------------
 
-def _auth_or_error(auth_path) -> tuple[HarajAuth | None, dict | None]:
+async def _auth_or_error(auth_path) -> tuple[HarajAuth | None, dict | None]:
     try:
-        return load_auth_from_env(auth_path), None
+        return await current_auth(auth_path), None
     except AuthError as exc:
         return None, {"ok": False, "error": str(exc)}
 
@@ -97,7 +101,7 @@ async def fetch_feed(
     `before_update_date` is the cursor for pagination — pass the last
     item's `updateDate` to get the next batch.
     """
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -131,7 +135,7 @@ async def promoted_posts(
     auth_path: str | None = None,
 ) -> dict:
     """Fetch the promoted-post carousel for a tag (e.g. 'حراج الأجهزة')."""
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -153,7 +157,7 @@ async def related_tags(
 ) -> dict:
     """Cities-with-counts for a given tag. Example: tag='حراج السيارات' returns
     [{tag, count, city}] sorted by count — powers the city-filter chips."""
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -170,7 +174,7 @@ async def is_following_tag(
     auth_path: str | None = None,
 ) -> dict:
     """True/false whether the authenticated user follows `tag`."""
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -201,7 +205,7 @@ async def search(
     """Search haraj by keyword — the real `search` operation, no hallucinated
     filters. `during_date` accepts '1days' | '3days' | '1week' | '1months'.
     `near` is a geohash string like '@26.4336,50.1116'."""
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -231,25 +235,28 @@ async def search(
 
 async def get_post_details(
     post_id: int,
-    full: bool = True,
+    full: bool = False,
     auth_path: str | None = None,
 ) -> dict:
-    """Fetch a post + 3 related groups via the real similarPosts endpoint.
+    """One post by id. `full` returns the raw post and the similar-post groups.
 
-    This is the canonical "fetch post by id" — there is no direct getById
-    operation in the GraphQL API.
+    similarPosts alone, which this tool used before v0.6.0, returns only
+    *other* people's posts; the post itself comes from posts(id:).
     """
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
         async with _client(auth) as client:
-            data = await client.get_post_details(post_id)
+            raw = await client.post_by_id(post_id)
+            if raw is None:
+                return {"ok": False, "error": f"post {post_id} not found", "id": post_id}
+            if not full:
+                return {"ok": True, "post": listing_summary(raw, detail=True)}
+            similar = await client.get_post_details(post_id)
     except HarajError as exc:
         return {"ok": False, "error": str(exc)}
-    if not data:
-        return {"ok": False, "error": f"post {post_id} not found", "id": post_id}
-    return {"ok": True, "post": data}
+    return {"ok": True, "post": raw, "similar": similar.get("groupTags") or []}
 
 
 async def post_like_info(
@@ -257,7 +264,7 @@ async def post_like_info(
     auth_path: str | None = None,
 ) -> dict:
     """{is_like, total, is_following} for a post."""
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -274,7 +281,7 @@ async def comments(
     auth_path: str | None = None,
 ) -> dict:
     """Comment list for a post."""
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -294,7 +301,7 @@ async def user(
 
     Pass either `username` (URL-encoded Arabic works) or `user_id`.
     """
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -311,7 +318,7 @@ async def is_following_user(
     auth_path: str | None = None,
 ) -> dict:
     """True/false whether the authenticated user follows `username`."""
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -327,7 +334,7 @@ async def notes(
     auth_path: str | None = None,
 ) -> dict:
     """User notifications (the bell icon)."""
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -343,7 +350,7 @@ async def sellers_list(
     auth_path: str | None = None,
 ) -> dict:
     """Sellers for a tag (used by real-estate, business, investment pages)."""
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -358,7 +365,7 @@ async def locker_shipment_offer(
     auth_path: str | None = None,
 ) -> dict:
     """{offerId, isEligible, price} for a post's Locker shipping option."""
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -373,7 +380,7 @@ async def post_contact(
     auth_path: str | None = None,
 ) -> dict:
     """Contact info (text, mobile, WhatsApp-enabled) for a post."""
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -388,7 +395,7 @@ async def follow_user(
     auth_path: str | None = None,
 ) -> dict:
     """Follow (or unfollow) a user. Returns the new is_following state."""
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -406,7 +413,7 @@ async def search_suggest(
 ) -> dict:
     """Live search-box autocomplete. Returns the top 10 suggestions for a
     typed prefix (e.g. prefix='شاشة' → ['شاشة', 'شاشة قيمنق', 'شاشة سامسونج', ...])."""
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -422,7 +429,7 @@ async def trending_keywords(
     auth_path: str | None = None,
 ) -> dict:
     """Top trending search terms over the last N days. Returns [{keyword, score}]."""
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -438,7 +445,7 @@ async def outgoing_buy_requests(
     auth_path: str | None = None,
 ) -> dict:
     """'Buy with confidence' escrow requests the user has placed."""
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -452,7 +459,7 @@ async def user_mention_suggestions(
     auth_path: str | None = None,
 ) -> dict:
     """Recent @-mention candidates for the comment / DM composer."""
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -469,7 +476,7 @@ async def live_streams(
 ) -> dict:
     """Currently-open haraj live shopping streams. Non-GraphQL REST endpoint
     (livestream.haraj.com.sa/streams)."""
-    auth, err = _auth_or_error(auth_path)
+    auth, err = await _auth_or_error(auth_path)
     if err:
         return err
     try:
@@ -487,15 +494,17 @@ async def live_streams(
 
 
 async def check_auth(auth_path: str | None = None) -> dict:
-    """Verify the JWT and lastRequestId in .env are still valid (not expired)."""
+    """Report whether the Haraj session works, renewing it first if it is due."""
     try:
-        auth = load_auth_from_env(auth_path)
+        auth = await current_auth(auth_path)
+        creds = load_credentials(auth_path)
+        saved = saved_session(creds)
     except AuthError as exc:
         return {"ok": False, "error": str(exc)}
     status = jwt_status(auth.jwt)
-    if not status.get("ok"):
-        return status
-    status["last_request_id_preview"] = auth.last_request_id[:20]
+    if status.get("ok"):
+        status["username"] = saved.get("username")
+        status["automatic_renewal"] = bool(saved.get("refresh_token") or creds.refresh_token)
     return status
 
 

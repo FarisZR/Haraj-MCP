@@ -1,0 +1,53 @@
+# haraj-mcp, plus OpenAI's tunnel client so ChatGPT can reach it without a public
+# address. Setup: ../docs/REMOTE_SETUP.md
+
+name: haraj-mcp
+
+services:
+  haraj-mcp:
+    image: ghcr.io/fariszr/haraj-mcp:${HARAJ_MCP_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      HARAJ_MCP_TOKEN: ${HARAJ_MCP_TOKEN:?set HARAJ_MCP_TOKEN in .env}
+      HARAJ_MCP_PUBLIC_URL: ${HARAJ_MCP_PUBLIC_URL:-}
+      HARAJ_MCP_TOOLSETS: ${HARAJ_MCP_TOOLSETS:-}
+      HARAJ_MCP_READ_ONLY: ${HARAJ_MCP_READ_ONLY:-}
+      HARAJ_MCP_POLL_SECONDS: ${HARAJ_MCP_POLL_SECONDS:-}
+      HARAJ_JWT: ${HARAJ_JWT:-}
+      HARAJ_REFRESH_TOKEN: ${HARAJ_REFRESH_TOKEN:-}
+    volumes:
+      - haraj-data:/data
+    ports:
+      - "${HARAJ_MCP_BIND:-127.0.0.1}:8000:8000"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  tunnel:
+    image: ghcr.io/openai/tunnel-client:v0.0.23
+    profiles: [tunnel]
+    restart: unless-stopped
+    user: "65534:65534"
+    environment:
+      CONTROL_PLANE_API_KEY: ${OPENAI_TUNNEL_KEY:-}
+      CONTROL_PLANE_TUNNEL_ID: ${OPENAI_TUNNEL_ID:-}
+      MCP_SERVER_URL: http://haraj-mcp:8000/mcp
+      # The tunnel signs in for ChatGPT, so ChatGPT needs no OAuth.
+      MCP_EXTRA_HEADERS: "Authorization: Bearer ${HARAJ_MCP_TOKEN}"
+      MCP_OAUTH_DISCOVERY: disabled
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      haraj-mcp:
+        condition: service_healthy
+
+volumes:
+  haraj-data:

@@ -1,7 +1,7 @@
 """Smoke tests for haraj-mcp.
 
 Tests:
-  1. All 21 tools register with FastMCP.
+  1. All tools register with FastMCP.
   2. The version URL in constants.py is the live one (2026-08-11).
   3. The sec-ch-ua-platform-version header is in default headers.
   4. The searchSuggest query preserves the initalChars typo.
@@ -20,12 +20,8 @@ Run:    python tests/test_smoke.py
 from __future__ import annotations
 
 import asyncio
-import json
-import re
-import subprocess
 import sys
 import time
-import urllib.parse
 from pathlib import Path
 
 # Make src/ importable when running from the project root.
@@ -37,22 +33,26 @@ def banner(label: str) -> None:
     print(f"\n=== {label} ===", flush=True)
 
 
-# --- 1. all 21 tools register ---
+# --- 1. all tools register ---
 
 def test_server_registers_all_tools():
     from haraj_mcp import tools as t
     from haraj_mcp.server import build_server
-    mcp = build_server()
+    from haraj_mcp.server import ALL_TOOLSETS, DEFAULT_TOOLSETS, TOOLSETS
+    mcp = build_server(ALL_TOOLSETS)
     async def list_tools():
         return await mcp.list_tools()
     names = {x.name for x in asyncio.run(list_tools())}
-    expected = set(t.TOOL_NAMES)
+    # The original 21 tools must all still exist, in some toolset.
+    assert set(t.TOOL_NAMES) <= names, set(t.TOOL_NAMES) - names
+    expected = {name for group in TOOLSETS.values() for name in group}
     missing = expected - names
     extra = names - expected
-    assert not missing, f"tools registered in server but missing from TOOL_NAMES: {missing}"
-    assert not extra, f"tools in server but not in TOOL_NAMES: {extra}"
-    assert len(names) == 21, f"expected 21 tools, got {len(names)}"
-    print(f"  OK  all 21 tools registered: {sorted(names)}")
+    assert not missing, f"tools in TOOLSETS but not registered: {missing}"
+    assert not extra, f"tools in server but not in TOOLSETS: {extra}"
+    default = {x.name for x in asyncio.run(build_server(DEFAULT_TOOLSETS).list_tools())}
+    assert default < names and "live_streams" not in default
+    print(f"  OK  all {len(names)} tools registered: {sorted(names)}")
 
 
 # --- 2. live version URL is set ---
@@ -217,82 +217,48 @@ def test_check_auth_missing():
     from haraj_mcp import tools
     out = asyncio.run(tools.check_auth(auth_path="/tmp/does_not_exist_at_all.env"))
     assert out["ok"] is False
-    assert "HARAJ_JWT" in out["error"]
+    assert "Not signed in" in out["error"]
     print(f"  OK  check_auth errors cleanly when .env is missing")
 
 
 # --- 9. end-to-end stdio ---
 
-def test_stdio_e2e():
-    """Spawn the server, send JSON-RPC initialize + tools/list, confirm response.
+def test_stdio_e2e(tmp_path=None):
+    """Start the real server process and talk to it with the MCP SDK client."""
+    import os
+    import tempfile
 
-    Uses Popen with a real stdin pipe so the server has time to respond
-    to both messages before we close stdin. The `subprocess.run(input=...)`
-    pattern closes stdin immediately, which made the server shut down
-    before it could reply to tools/list.
-    """
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "haraj_mcp"],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    cwd = str(tmp_path or tempfile.mkdtemp())
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "haraj_mcp"], cwd=cwd,
+        env={"PATH": os.environ["PATH"], "HOME": cwd, "HARAJ_MCP_ENV": f"{cwd}/none.env",
+             "HARAJ_MCP_TOOLSETS": "all"},
     )
-    try:
-        messages = (
-            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                        "params": {"protocolVersion": "2024-11-05",
-                                   "capabilities": {},
-                                   "clientInfo": {"name": "smoke", "version": "0"}}})
-            + "\n"
-            + json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
-            + "\n"
-            + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-            + "\n"
-        )
-        stdout, stderr = proc.communicate(input=messages, timeout=15)
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-    responses = []
-    for line in stdout.splitlines():
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                responses.append(json.loads(line))
-            except json.JSONDecodeError:
-                pass
-    assert len(responses) >= 2, (
-        f"expected 2 JSON-RPC responses, got {len(responses)}: {stdout[:500]!r}\n"
-        f"--- stderr ---\n{stderr[:500]}"
-    )
-    init = responses[0]
-    assert init.get("id") == 1
-    assert "result" in init, f"no result in initialize: {init}"
-    assert init["result"].get("serverInfo", {}).get("name") == "haraj"
-    tools_resp = responses[1]
-    assert tools_resp.get("id") == 2
-    tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
-    expected_tools = {
-        "fetch_feed", "promoted_posts", "related_tags", "is_following_tag",
-        "search", "get_post_details", "post_like_info", "comments",
-        "user", "is_following_user", "notes", "sellers_list",
-        "locker_shipment_offer", "post_contact", "follow_user",
-        "search_suggest", "trending_keywords", "outgoing_buy_requests",
-        "user_mention_suggestions", "live_streams", "check_auth",
-    }
-    missing = expected_tools - tool_names
-    assert not missing, f"missing tools from stdio response: {missing}"
-    assert len(tool_names) == 21, f"expected 21 tools, got {len(tool_names)}"
-    print(f"  OK  stdio server exposes all 21 tools")
+
+    async def session():
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as client:
+                init = await client.initialize()
+                listed = await client.list_tools()
+                result = await client.call_tool("check_auth", {})
+                return init, {t.name for t in listed.tools}, result
+
+    init, names, result = asyncio.run(asyncio.wait_for(session(), 30))
+    from haraj_mcp.server import TOOLSETS
+    assert init.serverInfo.name == "haraj"
+    assert names == {name for group in TOOLSETS.values() for name in group}
+    assert result.isError and "haraj-mcp login" in result.content[0].text
+    print(f"  OK  stdio server exposes all {len(names)} tools")
 
 
 # --- 10. tools/list descriptors include key real args ---
 
 def test_tool_descriptors_mention_real_args():
     from haraj_mcp.server import build_server
-    mcp = build_server()
+    mcp = build_server(["all"])
     async def list_tools():
         return await mcp.list_tools()
     tools = {t.name: t for t in asyncio.run(list_tools())}
@@ -315,17 +281,20 @@ def test_tool_descriptors_mention_real_args():
 
 def test_all_tools_have_full_annotations():
     """OpenAI's directory rejects tools missing any of the four hints, or
-    with non-boolean values. Assert all 21 tools declare all four."""
+    with non-boolean values. Assert every tool declares all four."""
     from haraj_mcp.server import build_server
 
-    mcp = build_server()
+    mcp = build_server(["all"])
 
     async def list_tools():
         return await mcp.list_tools()
 
     hints = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
     # Tools that mutate remote state must not claim to be read-only.
-    mutating = {"notes", "follow_user"}
+    destructive = {"create_listing", "edit_listing", "close_listing", "send_message"}
+    mutating = destructive | {
+        "notes", "follow_user", "upload_listing_photo", "bump_listing", "mark_conversation_read",
+    }
     for tool in asyncio.run(list_tools()):
         ann = tool.annotations
         assert ann is not None, f"{tool.name} has no annotations"
@@ -338,9 +307,9 @@ def test_all_tools_have_full_annotations():
             assert ann.readOnlyHint is False, f"{tool.name} mutates but claims readOnly"
         else:
             assert ann.readOnlyHint is True, f"{tool.name} should be read-only"
-        # None of these tools destroy data.
-        assert ann.destructiveHint is False, f"{tool.name} should not be destructive"
-    print(f"  OK  all 21 tools declare all four boolean annotation hints")
+        # Hard-to-undo actions must say so, and nothing else may.
+        assert ann.destructiveHint is (tool.name in destructive), tool.name
+    print(f"  OK  all tools declare all four boolean annotation hints")
 
 
 # --- 12. every tool parameter carries a schema description ---
@@ -351,7 +320,7 @@ def test_all_params_have_descriptions():
     of every tool has a non-empty description in its JSON schema."""
     from haraj_mcp.server import build_server
 
-    mcp = build_server()
+    mcp = build_server(["all"])
 
     async def list_tools():
         return await mcp.list_tools()
@@ -370,7 +339,7 @@ def test_all_params_have_descriptions():
 
 
 def main() -> int:
-    banner("1. all 21 tools register")
+    banner("1. all tools register")
     test_server_registers_all_tools()
     banner("2. version URL is current")
     test_version_url_is_current()

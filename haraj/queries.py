@@ -491,3 +491,221 @@ GET_USER_MENTION_SUGGESTIONS_QUERY = """
       getUserMentionSuggestions { userId, username, handler }
     }
 """
+
+# =========================================================================
+# Seller operations (v0.6.0).
+#
+# Contracts were read from the public web client and cross-checked against
+# the Android app 4.13.15; see docs/HARAJ_API.md for the evidence and for
+# which of them have been observed working.
+# =========================================================================
+
+# posts(id:) plus the one field PostFields lacks that an edit can replace.
+OWN_POST_QUERY = """
+    query FetchAds($id: [Int] = null) {
+      posts(id: $id) {
+        items { ...PostFields tagsFilters }
+        pageInfo { hasNextPage }
+      }
+    }
+    """ + POST_FIELDS
+
+USER_ROLES_QUERY = """
+    query UserRolesQuery($token: String!) {
+      userRoles(token: $token) { canPost canNotPostReason }
+    }
+"""
+
+# A query, not a mutation: Haraj's own server-side dry run of a listing.
+VALIDATE_POST_QUERY = """
+    query ValidatePostQuery(
+      $carExtraInfo: CarExtraInfo,
+      $token: String!,
+      $title: String!,
+      $bodyTEXT: String!,
+      $contact: String = null,
+      $tags: [String] = null,
+      $imagesList: [String] = null,
+      $lat: Float!,
+      $lon: Float!,
+      $price: String = null,
+      $locationInfoSource: locationInfoSource = null
+    ) {
+      validatePost(
+        CarExtraInfo: $carExtraInfo
+        token: $token
+        title: $title
+        bodyTEXT: $bodyTEXT
+        contact: $contact
+        tags: $tags
+        imagesList: $imagesList
+        lat: $lat
+        lon: $lon
+        price: $price
+        locationInfoSource: $locationInfoSource
+      ) {
+        status
+        notValidReason
+      }
+    }
+"""
+
+SUBMIT_POST_MUTATION = """
+    mutation SubmitPost(
+      $token: String!,
+      $title: String!,
+      $bodyTEXT: String!,
+      $lat: Float!,
+      $lon: Float!,
+      $imagesList: [String],
+      $tags: [String],
+      $locationInfoSource: locationInfoSource,
+      $neighborhoodId: Int,
+      $cityId: Int,
+      $contact: String,
+      $CarExtraInfo: CarExtraInfo,
+      $didCopyPaste: Boolean,
+      $countTypedChars: Int,
+      $price: String
+    ) {
+      submitPost(
+        token: $token
+        title: $title
+        bodyTEXT: $bodyTEXT
+        lat: $lat
+        lon: $lon
+        imagesList: $imagesList
+        tags: $tags
+        locationInfoSource: $locationInfoSource
+        neighborhoodId: $neighborhoodId
+        cityId: $cityId
+        contact: $contact
+        CarExtraInfo: $CarExtraInfo
+        didCopyPaste: $didCopyPaste
+        countTypedChars: $countTypedChars
+        price: $price
+      ) {
+        postId
+        notValidReason
+      }
+    }
+"""
+
+EDIT_POST_MUTATION = """
+    mutation MEditPost(
+      $token: String!,
+      $id: Int!,
+      $title: String,
+      $body: String,
+      $contact: String,
+      $tags: [String],
+      $imagesList: [String],
+      $lat: Float,
+      $lon: Float,
+      $price: String,
+      $carExtraInfo: CarExtraInfo,
+      $cityId: Int,
+      $neighborhoodId: Int,
+      $locationInfoSource: locationInfoSource
+    ) {
+      editPost(
+        token: $token
+        id: $id
+        title: $title
+        bodyTEXT: $body
+        contact: $contact
+        tags: $tags
+        imagesList: $imagesList
+        lat: $lat
+        lon: $lon
+        price: $price
+        CarExtraInfo: $carExtraInfo
+        cityId: $cityId
+        neighborhoodId: $neighborhoodId
+        locationInfoSource: $locationInfoSource
+      ) {
+        status
+        notValidReason
+        notValidReasonCode
+      }
+    }
+"""
+
+DELETE_POST_MUTATION = """
+    mutation DeletePost($token: String!, $id: Int!, $reason: String) {
+      deletePost(token: $token, id: $id, reason: $reason) {
+        status
+        notValidReason
+      }
+    }
+"""
+
+# "Refresh"/bump: moves the listing back to the top of the feed.
+UPDATE_POST_MUTATION = """
+    mutation UpdatePostMutation($token: String!, $id: Int!) {
+      updatePost(token: $token, id: $id) {
+        status
+        notValidReason
+        notValidReasonCode
+      }
+    }
+"""
+
+LIST_CITIES_QUERY = """
+    query ListCities($provinceId: Int!) {
+      ListCities(provinceId: $provinceId) { id name enName lat lon }
+    }
+"""
+
+LIST_NEIGHBORHOODS_QUERY = """
+    query ListNeighborhoods($cityId: Int!) {
+      ListNeighborhoods(cityId: $cityId) { id name enName lat lon }
+    }
+"""
+
+TAG_SUGGEST_QUERY = """
+    query tagSuggest($keyword: String!) {
+      tagSuggest(keyword: $keyword) { model tags { id name } }
+    }
+"""
+
+REFRESH_ACCESS_TOKEN_MUTATION = """
+    mutation RefreshAccessToken($refreshToken: String!) {
+      refreshAccessToken(refreshToken: $refreshToken) {
+        accessToken
+        refreshToken
+        ATvalidUntil
+        status
+        message
+      }
+    }
+"""
+
+# Sign-in. With a password this is the site's login form. With a code from
+# RESET_PASSWORD_MUTATION as the password it is the site's "forgot password".
+LOGIN_MUTATION = """
+    mutation login($username: String!, $password: String!, $oldToken: String!, $loginByURL: String) {
+      login(
+        username: $username
+        password: $password
+        oldRefreshToken: $oldToken
+        loginByURL: $loginByURL
+      ) {
+        accessToken
+        refreshToken
+        username
+        message
+        status
+      }
+    }
+"""
+
+RESET_PASSWORD_MUTATION = """
+    mutation ResetPassword($mobile: String!) {
+      resetPassword(mobile: $mobile) {
+        status
+        notValidReason
+        notValidReasonCode
+      }
+    }
+"""

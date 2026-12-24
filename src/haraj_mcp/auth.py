@@ -1,55 +1,63 @@
-"""Auth helpers for the haraj MCP server.
+"""The Haraj account session.
 
-Reads HARAJ_JWT and LAST_REQUEST_ID from a .env file next to the server
-(or in the directory the MCP client sets via cwd).
+Haraj has no OAuth or API keys. The server acts as one account, with the two
+tokens Haraj issues at sign-in: an access token (about 10 days) and a refresh
+token that renews it. sign_in.py gets them the way the website does, and they
+are kept in the session file (mode 0600).
 
-The MCP server doesn't read the haraj.com.sa login itself — it just
-forwards whatever JWT the user put in .env. Tokens expire every ~10 days;
-the user pastes fresh ones in Chrome DevTools and restarts.
+Tokens copied from a browser still work as an alternative, from the environment
+or a .env file: HARAJ_JWT and, for renewal, HARAJ_REFRESH_TOKEN.
+
+This is unrelated to the OAuth that MCP clients use to reach the HTTP
+transport; see http_app.py for that.
 """
 
 from __future__ import annotations
 
-import base64
+import asyncio
+import hashlib
 import json
+import logging
+import os
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from haraj.auth import AuthError, HarajAuth, _decode_jwt_payload
+from haraj.client import HarajClient
+from haraj.errors import HarajError
+
+log = logging.getLogger("haraj_mcp.auth")
+
+# Renew when less than this is left on the access token.
+RENEW_BEFORE_SECONDS = 24 * 3600
+# After a failed renewal, leave Haraj alone for this long.
+RENEW_RETRY_SECONDS = 15 * 60
+NOT_SIGNED_IN = "Not signed in to Haraj. check_auth says how to sign in."
+
+_KEYS = ("HARAJ_JWT", "HARAJ_REFRESH_TOKEN", "LAST_REQUEST_ID", "HARAJ_SESSION_FILE")
+
+_renew_lock = asyncio.Lock()
+_renew_failed: dict[str, tuple[float, str]] = {}  # refresh token -> (when, why)
+
 
 @dataclass
-class HarajAuth:
+class Credentials:
     jwt: str
+    refresh_token: str
     last_request_id: str
+    session_file: Path
 
-    def authorization_header(self) -> str:
-        return f"Bearer {self.jwt}"
-
-
-class AuthError(RuntimeError):
-    """Raised when auth is missing, malformed, or expired."""
-
-
-def _decode_jwt_payload(jwt: str) -> dict:
-    parts = jwt.split(".")
-    if len(parts) != 3:
-        raise AuthError("JWT does not look like a 3-part token.")
-    payload_b64 = parts[1]
-    padding = "=" * (-len(payload_b64) % 4)
-    try:
-        return json.loads(base64.urlsafe_b64decode(payload_b64 + padding))
-    except Exception as exc:
-        raise AuthError(f"Could not decode JWT payload: {exc}") from exc
+    @property
+    def seed(self) -> str:
+        """Identifies the configured credentials without storing them."""
+        return hashlib.sha256(f"{self.jwt}\n{self.refresh_token}".encode()).hexdigest()
 
 
-def load_auth_from_env(env_path: Path | str | None = None) -> HarajAuth:
-    """Load HARAJ_JWT and LAST_REQUEST_ID from .env.
-
-    If `env_path` is None, looks in (in order):
-      1) cwd of the server process
-      2) the haraj-mcp package directory
-      3) the user's home directory
-    """
+def _read_settings(env_path: Path | str | None) -> dict[str, str]:
+    """The .env file (explicit path, else cwd, package dir, home), then the
+    process environment, which wins."""
     if env_path is None:
         candidates = [
             Path.cwd() / ".env",
@@ -58,7 +66,6 @@ def load_auth_from_env(env_path: Path | str | None = None) -> HarajAuth:
         ]
     else:
         candidates = [Path(env_path)]
-
     raw: dict[str, str] = {}
     for path in candidates:
         if path.exists():
@@ -69,20 +76,155 @@ def load_auth_from_env(env_path: Path | str | None = None) -> HarajAuth:
                 key, _, value = line.partition("=")
                 raw[key.strip()] = value.strip().strip('"').strip("'")
             break
+    raw.update({key: os.environ[key] for key in _KEYS if os.environ.get(key)})
+    return raw
 
-    jwt = raw.get("HARAJ_JWT", "")
-    last_req = raw.get("LAST_REQUEST_ID", "")
 
-    if not jwt or jwt.startswith("eyJ....paste"):
+def load_credentials(env_path: Path | str | None = None) -> Credentials:
+    raw = _read_settings(env_path)
+    jwt = raw.get("HARAJ_JWT", "").removeprefix("Bearer ").strip()
+    if "....paste" in jwt:
+        jwt = ""
+    refresh = raw.get("HARAJ_REFRESH_TOKEN", "").strip()
+    last_request_id = raw.get("LAST_REQUEST_ID", "")
+    if last_request_id.startswith("0000000"):
+        last_request_id = ""
+    session = raw.get("HARAJ_SESSION_FILE", "")
+    path = Path(session).expanduser() if session else state_dir() / "session.json"
+    return Credentials(jwt, refresh, last_request_id, path)
+
+
+def state_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or "~/.local/state"
+    return Path(base).expanduser() / "haraj-mcp"
+
+
+def saved_session(creds: Credentials) -> dict:
+    """The session file, if it still applies. It records which configured tokens
+    were in place when it was written, so configuring new ones replaces it."""
+    try:
+        saved = json.loads(creds.session_file.read_text(encoding="utf-8"))
+        return saved if saved.get("seed") == creds.seed and saved.get("access_token") else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, AttributeError) as exc:
+        raise AuthError(f"The Haraj session file is unreadable: {type(exc).__name__}") from exc
+
+
+def session_tokens(creds: Credentials) -> tuple[str, str]:
+    """The newest (access, refresh) pair."""
+    saved = saved_session(creds)
+    if saved:
+        return saved["access_token"], saved.get("refresh_token") or creds.refresh_token
+    return creds.jwt, creds.refresh_token
+
+
+def check_writable(path: Path) -> None:
+    """Called before spending a one-time token whose replacement must be kept."""
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError:
+        pass
+    if not os.access(path.parent, os.W_OK):
+        raise AuthError(f"Cannot write to {path.parent}, where the server keeps its state.")
+
+
+def write_private_json(path: Path, value: dict) -> None:
+    """Replace the file in one step, readable by its owner only."""
+    check_writable(path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".haraj-session-")  # 0600
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(value, handle, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def save_session(creds: Credentials, access: str, refresh: str, username: str | None) -> None:
+    write_private_json(creds.session_file, {
+        "seed": creds.seed, "access_token": access, "refresh_token": refresh,
+        "username": username, "saved_at": int(time.time()),
+    })
+
+
+def seconds_left(jwt: str) -> float | None:
+    """Time to expiry, 0 when there is no token, None when it has no `exp`."""
+    if not jwt:
+        return 0
+    exp = _decode_jwt_payload(jwt).get("exp")
+    return max(exp - time.time(), 0) if isinstance(exp, (int, float)) else None
+
+
+def _needs_renewal(jwt: str) -> bool:
+    left = seconds_left(jwt)
+    return left is not None and left < RENEW_BEFORE_SECONDS
+
+
+def load_auth_from_env(env_path: Path | str | None = None) -> HarajAuth:
+    """The credentials as they are now, without renewing them."""
+    creds = load_credentials(env_path)
+    access, _ = session_tokens(creds)
+    if not access:
+        raise AuthError(NOT_SIGNED_IN)
+    return HarajAuth(jwt=access, last_request_id=creds.last_request_id)
+
+
+async def current_auth(env_path: Path | str | None = None) -> HarajAuth:
+    """Credentials for a call, renewed first when they are about to expire."""
+    creds = load_credentials(env_path)
+    access, refresh = session_tokens(creds)
+    if not access and not refresh:
+        raise AuthError(NOT_SIGNED_IN)
+    if refresh and _needs_renewal(access):
+        async with _renew_lock:
+            access, refresh = session_tokens(creds)  # another call may have renewed
+            if _needs_renewal(access):
+                access = await _renew(creds, access, refresh)
+    if seconds_left(access) == 0:
+        why = _renew_failed.get(refresh, (0, ""))[1]
         raise AuthError(
-            "HARAJ_JWT not set. Paste your Bearer token into .env next to the server."
+            "The Haraj session has ended. check_auth says how to sign in again."
+            + (f" Renewal failed: {why}" if why else "")
         )
-    if not last_req or last_req.startswith("0000000"):
-        raise AuthError(
-            "LAST_REQUEST_ID not set. Paste the lastRequestId header value into .env."
-        )
+    return HarajAuth(jwt=access, last_request_id=creds.last_request_id)
 
-    return HarajAuth(jwt=jwt, last_request_id=last_req)
+
+async def _renew(creds: Credentials, access: str, refresh: str) -> str:
+    failed_at, _ = _renew_failed.get(refresh, (0.0, ""))
+    if time.time() - failed_at < RENEW_RETRY_SECONDS:
+        return access
+    check_writable(creds.session_file)
+    try:
+        async with HarajClient(HarajAuth(jwt=access)) as client:
+            result = await client.refresh_access_token(refresh)
+        new_access = result.get("accessToken")
+        if not new_access:
+            raise HarajError(str(result.get("message") or "Haraj did not return a new token"))
+        _decode_jwt_payload(new_access)
+    except (HarajError, AuthError) as exc:
+        newer, _ = session_tokens(creds)
+        if newer != access:
+            return newer  # another process sharing the session file got there first
+        _renew_failed[refresh] = (time.time(), str(exc)[:200])
+        log.warning("Haraj session renewal failed: %s", str(exc)[:200])
+        return access
+    username = saved_session(creds).get("username")
+    save_session(creds, new_access, result.get("refreshToken") or refresh, username)
+    _renew_failed.pop(refresh, None)
+    log.info("Haraj session renewed")
+    return new_access
+
+
+def user_id(auth: HarajAuth) -> int:
+    """The account's numeric id, which Haraj puts in the token's `id` claim."""
+    try:
+        return int(_decode_jwt_payload(auth.jwt)["id"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise AuthError("The Haraj token does not say which account it belongs to.") from exc
 
 
 def jwt_status(jwt: str) -> dict:
@@ -101,14 +243,13 @@ def jwt_status(jwt: str) -> dict:
         return {
             "ok": False,
             "expired_at": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(exp)),
-            "error": "JWT has expired. Re-login to haraj.com.sa and refresh .env.",
+            "error": "The Haraj session has expired.",
         }
 
-    seconds_left = exp - now
     return {
         "ok": True,
         "expires_at": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(exp)),
-        "seconds_remaining": int(seconds_left),
+        "seconds_remaining": int(exp - now),
         "user_id": payload.get("id"),
         "tc": payload.get("tc"),
     }
